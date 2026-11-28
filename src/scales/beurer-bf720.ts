@@ -3,6 +3,7 @@ import type {
   CharacteristicBinding,
   ConnectionContext,
   ScaleAdapterCore,
+  ScaleUserConsent,
   GattWiring,
   MultiCharNotify,
   ScaleReading,
@@ -22,6 +23,12 @@ const CHR_BODY_COMPOSITION = uuid16(0x2a9c); // Body Composition Service 0x181B
 const CHR_USER_CONTROL_POINT = uuid16(0x2a9f); // User Data Service 0x181C
 const CHR_DB_CHANGE_INCREMENT = uuid16(0x2a99); // User Data Service 0x181C
 const CHR_CURRENT_TIME = uuid16(0x2a2b); // Current Time Service 0x1805
+/**
+ * Beurer vendor "take measurement" on service 0xFFFF. Writing `00` makes the
+ * scale replay the stored measurements of the slot that is currently
+ * consented, which is how a household reads both profiles from one session.
+ */
+const CHR_TAKE_MEASUREMENT = uuid16(0x0006);
 const CHR_DATE_OF_BIRTH = uuid16(0x2a85); // User Data Service 0x181C
 const CHR_GENDER = uuid16(0x2a8c); // User Data Service 0x181C
 const CHR_HEIGHT = uuid16(0x2a8e); // User Data Service 0x181C
@@ -153,6 +160,35 @@ const UCP_RESULTS: Record<number, string> = {
   0x05: 'USER_NOT_AUTHORIZED',
 };
 
+/**
+ * Multi-user stored sweep timing.
+ *
+ * The scan only connects once the advertisement says a weigh-in is waiting, so
+ * the scale has already finished measuring and stored the record when the link
+ * comes up. The wait is just long enough for the session to settle, not the
+ * eight seconds a weigh-in needs: while it lasts the scale's display cycles
+ * between the user slots, waiting to be told which one is standing on it. It
+ * used to be twelve seconds, and the cycle lasted that long in front of the
+ * person. Three seconds per slot covers the burst of stored frames the scale
+ * replays.
+ */
+const STORED_SYNC_SETTLE_MS = 2_000;
+const STORED_SYNC_DRAIN_MS = 3_000;
+const CONSENT_RESPONSE_TIMEOUT_MS = 6_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function missingPinError(): Error {
+  return new Error(
+    'Beurer BF720/BF105/BF500/BF788/BF950 needs a consent PIN. Set `users[].beurer_pin` in config.yaml ' +
+      '(the code the scale was paired with in the Beurer / openScale app, or shown on ' +
+      "the scale's control unit). If the scale was factory reset or had its batteries " +
+      'removed, every user slot and its code are gone; try `beurer_pin: 0`.',
+  );
+}
+
 interface CachedComp {
   fat?: number; // %
   muscle?: number; // %
@@ -194,6 +230,14 @@ class Bf720Session {
   consentSent = false;
   /** Whether a reading was emitted this session (gates the session-end warning). */
   readingEmitted = false;
+  /**
+   * Stored records already emitted this session. The scale replays its memory
+   * in bursts and can repeat a record inside one burst (the 17:59:27 frame
+   * appeared twice in the capture that validated the sweep). Kept per session,
+   * not per process: the next connection must be free to export the record
+   * again if it is the only thing the scale has.
+   */
+  seenReadings = new Set<string>();
 }
 
 /**
@@ -227,6 +271,9 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
   // SIG User Data Service (0x181C) CCCD writes need an encrypted link; the
   // node-ble handler attempts a best-effort bond before subscribing. #168
   readonly requiresBonding = true;
+  // The advertisement says when the scale holds nothing new; connecting then
+  // only wakes its display and makes the multi-user sweep cycle the slots.
+  readonly requiresPendingReadingToConnect = true;
 
   readonly characteristics: CharacteristicBinding[] = [
     { uuid: CHR_WEIGHT_MEASUREMENT, type: 'notify' },
@@ -253,6 +300,12 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
   private registerNewUser = false;
   /** users[].beurer_provision: write the profile into an empty scale (#229). */
   private provision = false;
+  /** Multi-user stored sweep running this session (two or more configured slots). */
+  private storedSync = false;
+  /** Result byte of the consent write the stored sweep is waiting on. */
+  private consentResult: number | undefined;
+  /** Resolves the stored sweep's consent wait when the scale answers. */
+  private consentResolve: (() => void) | undefined;
   /**
    * Field labels already warned about, for the process lifetime. In continuous
    * mode a scale with a legitimately empty field would otherwise print the same
@@ -347,7 +400,20 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
     );
     if (!entry) return undefined;
     if (entry.data.length === 0) return false;
-    if (entry.data.length === 1 && entry.data[0] === 0x01) return true;
+    // One byte: `01` is the BF915 "a weigh-in is waiting" frame (#418). The
+    // BF720 advertises `08` alone once its memory holds nothing new; the scan
+    // uses that to avoid connecting and waking the display for nothing.
+    if (entry.data.length === 1) {
+      if (entry.data[0] === 0x01) return true;
+      if (entry.data[0] === 0x08) return false;
+      return undefined;
+    }
+    // BF720: `01 08` or `02 08` while a weigh-in waits, `08` alone or an empty
+    // payload when none does. The second byte is the `08` status above; the
+    // first counts the pending records.
+    if (entry.data.length === 2 && entry.data[1] === 0x08) {
+      return entry.data[0] === 0x01 || entry.data[0] === 0x02;
+    }
     return undefined;
   }
 
@@ -365,22 +431,22 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
       );
     }
 
-    const pin = ctx.scaleAuth?.pin;
-    if (pin == null) {
-      throw new Error(
-        'Beurer BF720/BF105/BF500/BF788/BF950 needs a consent PIN. Set `users[].beurer_pin` in config.yaml ' +
-          '(the code the scale was paired with in the Beurer / openScale app, or shown on ' +
-          "the scale's control unit). If the scale was factory reset or had its batteries " +
-          'removed, every user slot and its code are gone; try `beurer_pin: 0`.',
-      );
-    }
-    const userIndex = ctx.scaleAuth?.userIndex ?? 1;
+    const consents = ctx.scaleAuth?.consents ?? [];
+    // Two or more configured slots: the scale only opens the slot that is
+    // consented, so one consent can never read the other person's weigh-in.
+    // Sweep every slot instead. Registration keeps its own single-shot path.
+    const storedSync = consents.length >= 2 && ctx.scaleAuth?.registerNewUser !== true;
+    // The stored sweep carries one PIN per slot; every other path needs the
+    // primary user's. Refuse before the first write, so a config mistake is one
+    // clear error and not a session that writes the clock and then fails.
+    if (!storedSync && ctx.scaleAuth?.pin == null) throw missingPinError();
 
     this.session += 1;
     this.ctx = ctx;
-    this.userIndex = userIndex;
+    this.userIndex = ctx.scaleAuth?.userIndex ?? consents[0]?.userIndex ?? 1;
     this.registerNewUser = ctx.scaleAuth?.registerNewUser === true;
     this.provision = ctx.scaleAuth?.provision === true;
+    this.storedSync = storedSync;
 
     await ctx.write(CHR_CURRENT_TIME, this.buildCurrentTime(), true);
 
@@ -397,6 +463,8 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
     }
 
     if (this.registerNewUser) {
+      const pin = ctx.scaleAuth?.pin;
+      if (pin == null) throw missingPinError();
       // One-shot provisioning, opt-in and never automatic. It CREATES a record
       // on the device and the slots are finite, so doing it on every rejected
       // consent would fill the scale with orphans. The user turns it on once,
@@ -415,6 +483,15 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
       return;
     }
 
+    if (this.storedSync) {
+      await this.runStoredSync(ctx, consents);
+      return;
+    }
+
+    const pin = ctx.scaleAuth?.pin;
+    if (pin == null) throw missingPinError();
+    const userIndex = this.userIndex;
+
     await ctx.write(
       CHR_USER_CONTROL_POINT,
       [UCP_CONSENT, userIndex & 0xff, pin & 0xff, (pin >> 8) & 0xff],
@@ -422,6 +499,117 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
     );
     this.s.consentSent = true;
     bleLog.debug(`Beurer BF720: consent sent for user index ${userIndex}`);
+  }
+
+  /**
+   * Read every configured slot's stored measurements.
+   *
+   * The scale remembers the last-consented user and opens only that slot, so a
+   * second person's weigh-in is never sent with a single consent. It also stores
+   * each slot's measurements, and writing `00` on the vendor take-measurement
+   * characteristic replays the one for whichever slot is currently consented.
+   * So: consent for each slot in turn and ask for that slot's copy.
+   *
+   * The consent is deliberately NOT cleared at the end. Writing the opcode with
+   * user index 0 is not a clear the scale accepts: it answers
+   * USER_NOT_AUTHORIZED, and then its display cycles between the user slots,
+   * waiting to be told which one is on it, until it powers off. The maintainer
+   * watched exactly that after every weigh-in. Leaving the last accepted consent
+   * in place keeps the scale settled, and the runtime attributes a reading by
+   * its weight when the frame names no user slot, which a BF720 frame does not.
+   *
+   * Frames carry their own timestamp. The runtime routes an old one to
+   * `RawReading.history` and lets a fresh one end the session as a live reading,
+   * so this loop can stop early without losing anything: the remaining slots
+   * stay in the scale's memory for the next connection.
+   */
+  private async runStoredSync(ctx: ConnectionContext, consents: ScaleUserConsent[]): Promise<void> {
+    bleLog.info(
+      `Beurer BF720: multi-user sweep for ${consents.length} slot(s); waiting ` +
+        `${STORED_SYNC_SETTLE_MS / 1000}s for the weigh-in to settle`,
+    );
+    await sleep(STORED_SYNC_SETTLE_MS);
+
+    let asked = 0;
+    for (const [index, consent] of consents.entries()) {
+      if (this.ctx !== ctx) {
+        bleLog.debug('Beurer BF720: session ended during the stored sweep; stopping');
+        break;
+      }
+      const result = await this.consentFor(ctx, consent.userIndex, consent.pin);
+      // The living person on the scale answers a consent with a measurement
+      // instead of an indication: the session ends on the reading, and the wait
+      // for the User Control Point answer never resolves.
+      if (this.ctx !== ctx) {
+        bleLog.debug(
+          'Beurer BF720: the session ended on a reading while the consent answer was ' +
+            'awaited; stopping the sweep',
+        );
+        break;
+      }
+      if (result !== UCP_RESULT_SUCCESS) {
+        const why =
+          result == null ? 'no answer' : (UCP_RESULTS[result] ?? `0x${result.toString(16)}`);
+        const message =
+          `Beurer BF720: consent for slot ${consent.userIndex} refused (${why}); ` +
+          'its stored measurements are skipped';
+        // Only the last slot is worth a warning. A scale that answers nothing
+        // for the slot of the person who is not standing on it is normal: the
+        // next slot is the one that will answer.
+        if (index === consents.length - 1) bleLog.warn(message);
+        else bleLog.debug(message);
+        continue;
+      }
+      if (!ctx.availableChars.has(CHR_TAKE_MEASUREMENT)) {
+        bleLog.debug(
+          'Beurer BF720: the scale has no take-measurement characteristic; ' +
+            'stored measurements cannot be requested',
+        );
+        continue;
+      }
+      try {
+        await ctx.write(CHR_TAKE_MEASUREMENT, [0x00], true);
+        asked += 1;
+        bleLog.debug(`Beurer BF720: stored measurement requested for slot ${consent.userIndex}`);
+      } catch (err) {
+        bleLog.debug(`Beurer BF720: stored measurement request failed: ${String(err)}`);
+      }
+      await sleep(STORED_SYNC_DRAIN_MS);
+    }
+
+    bleLog.info(
+      `Beurer BF720: stored sweep done, ${asked}/${consents.length} slot(s) asked for their copy`,
+    );
+  }
+
+  /** Consent for one slot and wait for the User Control Point answer. */
+  private async consentFor(
+    ctx: ConnectionContext,
+    userIndex: number,
+    pin: number,
+  ): Promise<number | undefined> {
+    const answer = new Promise<number | undefined>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.consentResolve = undefined;
+        resolve(this.consentResult);
+      };
+      this.consentResolve = finish;
+      this.consentResult = undefined;
+      const timer = setTimeout(finish, CONSENT_RESPONSE_TIMEOUT_MS);
+    });
+
+    await ctx.write(
+      CHR_USER_CONTROL_POINT,
+      [UCP_CONSENT, userIndex & 0xff, pin & 0xff, (pin >> 8) & 0xff],
+      true,
+    );
+    this.s.consentSent = true;
+    bleLog.debug(`Beurer BF720: consent sent for slot ${userIndex} (stored sweep)`);
+    return answer;
   }
 
   /**
@@ -681,7 +869,7 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
           "'beurer_register_new_user' back off, or the next run registers another one.",
       );
       this.s.consentAccepted = true;
-      void this.syncUserProfile(this.session);
+      if (!this.storedSync) void this.syncUserProfile(this.session);
       return;
     }
     if (data[1] !== UCP_CONSENT) {
@@ -693,11 +881,19 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
     }
     this.s.consentAnswered = true;
     const result = data[2];
+    // Hand the result to the stored sweep, which is awaiting this answer before
+    // it asks for that slot's measurements.
+    this.consentResult = result;
+    const resolveConsent = this.consentResolve;
+    this.consentResolve = undefined;
+    resolveConsent?.();
     const name = UCP_RESULTS[result] ?? `0x${result.toString(16).padStart(2, '0')}`;
     if (result === UCP_RESULT_SUCCESS) {
       this.s.consentAccepted = true;
       bleLog.debug('Beurer BF720: consent accepted, awaiting measurement');
-      void this.syncUserProfile(this.session);
+      // The sweep consents for every slot in turn; committing each slot's
+      // profile from the primary user's config would overwrite the others.
+      if (!this.storedSync) void this.syncUserProfile(this.session);
     } else if (result === UCP_RESULT_NOT_AUTHORIZED) {
       bleLog.warn(
         'Beurer BF720: consent rejected (USER_NOT_AUTHORIZED). Check `users[].beurer_pin` ' +
@@ -757,6 +953,13 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
           'log on issue #229.',
       );
     }
+    // Unblock a stored sweep waiting on a consent answer that will never come,
+    // and drop the sweep flag so the next session starts from the normal path.
+    const resolveConsent = this.consentResolve;
+    this.consentResolve = undefined;
+    this.consentResult = undefined;
+    resolveConsent?.();
+    this.storedSync = false;
     // Clearing the cache here as well as in onSessionStart matters: multi-char
     // subscriptions are enabled before onConnected is awaited, so a frame from
     // the next session could otherwise be parsed against this session's values
@@ -925,6 +1128,18 @@ export class BeurerBf720Adapter implements ScaleAdapterCore, GattWiring, MultiCh
    */
   private buildReading(): ScaleReading | null {
     if (this.s.cachedWeight <= 0 || this.s.cachedComp.fat == null) return null;
+    // Drop a record the scale repeated inside the same replay burst. Only a
+    // stamped record can be identified without guessing: an unstamped frame is
+    // the live one and must reach the session.
+    const ts = this.s.cachedTimestamp;
+    if (ts && !Number.isNaN(ts.getTime())) {
+      const key = `${this.s.cachedUserIndex ?? ''}|${ts.getTime()}|${this.s.cachedWeight.toFixed(2)}`;
+      if (this.s.seenReadings.has(key)) {
+        bleLog.debug(`Beurer BF720: dropping a repeated stored record (${key})`);
+        return null;
+      }
+      this.s.seenReadings.add(key);
+    }
     const reading: ScaleReading = {
       weight: this.s.cachedWeight,
       impedance: this.s.cachedComp.impedance ?? 0,

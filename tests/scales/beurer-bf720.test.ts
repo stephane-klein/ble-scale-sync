@@ -1253,6 +1253,18 @@ describe('BeurerBf720Adapter.advertisesPendingReading (#471)', () => {
     ).toBe(undefined);
   });
 
+  it('reads the BF720 payloads: 02 08 and 01 08 wait, 08 alone does not', () => {
+    expect(
+      adapter.advertisesPendingReading(withServiceData(LOGGED_UUID, Buffer.from([0x02, 0x08]))),
+    ).toBe(true);
+    expect(
+      adapter.advertisesPendingReading(withServiceData(LOGGED_UUID, Buffer.from([0x01, 0x08]))),
+    ).toBe(true);
+    expect(
+      adapter.advertisesPendingReading(withServiceData(LOGGED_UUID, Buffer.from([0x08]))),
+    ).toBe(false);
+  });
+
   it('takes the 16-bit and the undashed 128-bit form of the UUID', () => {
     expect(adapter.advertisesPendingReading(withServiceData('181d', Buffer.from([0x01])))).toBe(
       true,
@@ -1260,5 +1272,117 @@ describe('BeurerBf720Adapter.advertisesPendingReading (#471)', () => {
     expect(adapter.advertisesPendingReading(withServiceData(uuid16(0x181d), Buffer.alloc(0)))).toBe(
       false,
     );
+  });
+});
+
+/**
+ * Multi-user households: the scale remembers the last-consented user and opens
+ * only that slot, so one consent can never read the other person's weigh-in.
+ * The adapter sweeps every configured slot, asks for that slot's stored copy
+ * with the vendor take-measurement characteristic, and clears the active
+ * consent at the end.
+ */
+describe('BeurerBf720Adapter multi-user stored sweep', () => {
+  const CHR_TAKE = uuid16(0x0006);
+
+  // No consent clear at the end on purpose: writing the consent opcode with
+  // user index 0 gets USER_NOT_AUTHORIZED, and the scale then cycles its display
+  // between the user slots until it powers off.
+  it('consents for each slot and asks for its stored copy, then leaves the consent', async () => {
+    vi.useFakeTimers();
+    try {
+      const adapter = makeAdapter();
+      const write = vi.fn().mockResolvedValue(undefined);
+      const read = vi.fn().mockResolvedValue(Buffer.alloc(0));
+      const ctx = makeCtx({
+        availableChars: new Set([CHR_WEIGHT, CHR_BODYCOMP, CHR_UCP, CHR_TIME, CHR_TAKE]),
+        scaleAuth: {
+          consents: [
+            { userIndex: 1, pin: 1234 },
+            { userIndex: 2, pin: 5678 },
+          ],
+        },
+        write,
+        read,
+      });
+
+      const connected = adapter.onConnected(ctx);
+
+      // Let the session settle, then the first consent goes out.
+      await vi.advanceTimersByTimeAsync(2_000);
+      let ucpCalls = write.mock.calls.filter(([uuid]) => uuid === CHR_UCP);
+      expect(ucpCalls).toHaveLength(1);
+      expect(ucpCalls[0][1]).toStrictEqual([0x02, 1, 1234 & 0xff, (1234 >> 8) & 0xff]);
+
+      // The scale accepts slot 1: the request for its stored copy follows.
+      adapter.parseCharNotification(CHR_UCP, Buffer.from([0x20, 0x02, 0x01]));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(write.mock.calls.filter(([uuid]) => uuid === CHR_TAKE)).toStrictEqual([
+        [CHR_TAKE, [0x00], true],
+      ]);
+
+      // Slot 2 gets its own consent and request.
+      ucpCalls = write.mock.calls.filter(([uuid]) => uuid === CHR_UCP);
+      expect(ucpCalls).toHaveLength(2);
+      expect(ucpCalls[1][1]).toStrictEqual([0x02, 2, 5678 & 0xff, (5678 >> 8) & 0xff]);
+      adapter.parseCharNotification(CHR_UCP, Buffer.from([0x20, 0x02, 0x01]));
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      // Nothing is written after the last slot: the accepted consent of slot 2
+      // stays, which keeps the scale's display settled.
+      ucpCalls = write.mock.calls.filter(([uuid]) => uuid === CHR_UCP);
+      expect(ucpCalls).toHaveLength(2);
+      expect(write.mock.calls.filter(([uuid]) => uuid === CHR_TAKE)).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(write.mock.calls.filter(([uuid]) => uuid === CHR_UCP)).toHaveLength(2);
+      await connected;
+      // The sweep must not commit the primary user's profile onto every slot.
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // A person standing on the scale answers a consent with a measurement, not
+  // with a User Control Point indication. The session then ends on the reading,
+  // and the sweep must stop quietly: it used to report "consent for slot 1
+  // refused (no answer)" on every successful weigh-in, which reads as a PIN
+  // problem that does not exist.
+  it('stops the sweep quietly when a reading ends the session', async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(bleLog, 'warn').mockImplementation(() => {});
+    try {
+      const adapter = makeAdapter();
+      const write = vi.fn().mockResolvedValue(undefined);
+      const ctx = makeCtx({
+        availableChars: new Set([CHR_WEIGHT, CHR_BODYCOMP, CHR_UCP, CHR_TIME, CHR_TAKE]),
+        scaleAuth: {
+          consents: [
+            { userIndex: 1, pin: 1234 },
+            { userIndex: 2, pin: 5678 },
+          ],
+        },
+        write,
+        read: vi.fn().mockResolvedValue(Buffer.alloc(0)),
+      });
+
+      const connected = adapter.onConnected(ctx);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(write.mock.calls.filter(([uuid]) => uuid === CHR_UCP)).toHaveLength(1);
+
+      // The measurement of the person on the scale arrives, the runtime ends
+      // the session, and the consent answer never comes.
+      adapter.onSessionEnd!();
+      await vi.advanceTimersByTimeAsync(0);
+      await connected;
+
+      expect(warn.mock.calls.flat().join(' ')).not.toContain('refused');
+      // Slot 2 is not asked: the sweep stopped on the first slot.
+      expect(write.mock.calls.filter(([uuid]) => uuid === CHR_UCP)).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

@@ -383,21 +383,50 @@ describe('resolveScaleAuth', () => {
       beurer_provision: true,
       beurer_register_new_user: false,
     };
-    expect(resolveScaleAuth(user)).toStrictEqual({
+    expect(resolveScaleAuth([user])).toStrictEqual({
       pin: 1234,
       userIndex: 2,
       provision: true,
       registerNewUser: false,
+      consents: [{ userIndex: 2, pin: 1234 }],
     });
   });
 
   it('yields an all-unset auth for no user', () => {
-    expect(resolveScaleAuth(undefined)).toStrictEqual({
+    expect(resolveScaleAuth([])).toStrictEqual({
       pin: undefined,
       userIndex: undefined,
       provision: undefined,
       registerNewUser: undefined,
+      consents: [],
     });
+  });
+
+  it('collects every user with a PIN and a slot for the stored sweep', () => {
+    const first: UserConfig = { ...USER, beurer_pin: 1234 };
+    const second: UserConfig = {
+      ...USER,
+      name: 'Bob',
+      slug: 'bob',
+      beurer_pin: 5678,
+      beurer_user_index: 2,
+    };
+    expect(resolveScaleAuth([first, second])).toStrictEqual({
+      pin: 1234,
+      userIndex: undefined,
+      provision: undefined,
+      registerNewUser: undefined,
+      consents: [
+        { userIndex: 1, pin: 1234 },
+        { userIndex: 2, pin: 5678 },
+      ],
+    });
+  });
+
+  it('skips a later user without a slot rather than guessing one', () => {
+    const first: UserConfig = { ...USER, beurer_pin: 1234 };
+    const second: UserConfig = { ...USER, name: 'Bob', slug: 'bob', beurer_pin: 5678 };
+    expect(resolveScaleAuth([first, second]).consents).toStrictEqual([{ userIndex: 1, pin: 1234 }]);
   });
 });
 

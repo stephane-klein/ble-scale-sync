@@ -372,6 +372,28 @@ export class StaleLinkError extends Error {
 }
 
 /**
+ * The cycle found the scale but skipped the connect: its advertisement says the
+ * scale holds no pending weigh-in, so connecting would only wake its display and
+ * run the multi-user sweep for nothing.
+ *
+ * Not a failure in the radio: the advertisement was heard this cycle. The
+ * runtime therefore logs it as a scale that was found and waits
+ * `runtime.idle_rescan_delay`, instead of claiming no scale was found.
+ */
+export class PendingReadingAbsentError extends Error {
+  readonly #mac: string;
+
+  constructor(mac: string) {
+    super(`${mac} advertises no pending weigh-in; waiting for the next one`);
+    this.#mac = mac;
+  }
+
+  get mac(): string {
+    return this.#mac;
+  }
+}
+
+/**
  * The scale was found, but it is not paired and nobody confirmed the last
  * pairing on it, so this cycle did not connect to it (#471, D063). The cycle
  * listened to its advertisements for the rest of the discovery budget instead.

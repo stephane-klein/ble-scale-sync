@@ -251,11 +251,33 @@ export interface CharacteristicBinding {
  * adapters whose scale gates measurements behind a consent code (Beurer SIG
  * BF720 / BF105). Absent for every other adapter.
  */
+/** One configured user's Beurer consent material, for the multi-user sweep. */
+export interface ScaleUserConsent {
+  /** Slot on the scale this user's profile occupies (1-8). */
+  userIndex: number;
+  /** Four-digit consent code the scale holds for that slot. */
+  pin: number;
+}
+
 export interface ScaleAuth {
   /** Consent code (0-9999) the scale was paired with. */
   pin?: number;
   /** Scale user slot index the consent applies to (defaults to 1). */
   userIndex?: number;
+  /**
+   * Every configured user's consent, primary user included.
+   *
+   * A Beurer BF7xx/BF9xx scale remembers the last-consented user and opens only
+   * that slot's measurements, so a household with two profiles cannot be read
+   * with one consent: the second person's weigh-in is never sent. The adapter
+   * uses this list to consent for each slot in turn and request that slot's
+   * stored measurement with the take-measurement characteristic, then clears the
+   * active consent so the scale's own user detection works again.
+   *
+   * Absent or with a single entry, the adapter keeps the original
+   * consent-once behaviour.
+   */
+  consents?: ScaleUserConsent[];
   /** Write the configured profile into a scale that has nothing stored (#229). */
   provision?: boolean;
   /**
@@ -423,6 +445,22 @@ export interface ScaleAdapterCore {
    * do I/O: it runs on every advertisement while the pairing is held back.
    */
   advertisesPendingReading?(device: BleDeviceInfo): boolean | undefined;
+
+  /**
+   * Opt in to using {@link advertisesPendingReading} as a **connect** gate, not
+   * just as the pairing hint.
+   *
+   * The BF720 family advertises `08` alone when its memory holds nothing new,
+   * and `02 08` / `01 08` while a weigh-in waits. Connecting on the `08` state
+   * wakes the scale's display, and the multi-user sweep then makes it cycle
+   * through the user slots on every scan, for nothing. With this flag, a `false`
+   * hint skips the connect and waits for the next advertisement; a real weigh-in
+   * flips the flag, and a stored record waits in the scale.
+   *
+   * Off by default: for every other adapter the hint stays a pairing-only
+   * signal, as its contract says.
+   */
+  readonly requiresPendingReadingToConnect?: boolean;
 
   /**
    * Receive per-device runtime config (e.g. a MiBeacon bind key) from the

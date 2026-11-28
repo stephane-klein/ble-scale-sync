@@ -21,6 +21,7 @@ import {
   POST_DISCOVERY_QUIESCE_MS,
   GATT_DISCOVERY_TIMEOUT_MS,
   DISCOVERY_TIMEOUT_MS,
+  PendingReadingAbsentError,
   StaleLinkError,
 } from '../types.js';
 import {
@@ -90,6 +91,7 @@ import {
   waitForTargetDevice,
 } from './scan-stages.js';
 import { readsFromAdvertisement, safeName } from '../advertisement.js';
+import { tagBleFailure } from '../failure-kind.js';
 
 /** Max time to wait for a BLE pairing/bonding handshake before giving up. */
 const BONDING_TIMEOUT_MS = 15_000;
@@ -586,6 +588,18 @@ export async function scanAndReadRaw(opts: ScanOptions): Promise<RawReading> {
         mac,
         found.advert.serviceData,
       );
+      // An adapter that can read the "pending weigh-in" flag says false when
+      // the scale holds nothing new. Connecting anyway wakes its display and,
+      // with the multi-user stored sweep, makes it cycle through the user slots
+      // on every scan. Skip this advertisement and wait for the next one: a
+      // real weigh-in flips the flag, and a stored record waits in the scale.
+      if (adapter?.requiresPendingReadingToConnect && cycleHint === false) {
+        bleLog.debug(`${mac} advertises no pending reading; not connecting`);
+        // Tagged 'idle' here rather than left to classifyBleFailure(): the
+        // advertisement that was just read proves the radio works, so there is
+        // nothing to probe, and the cycle waits runtime.idle_rescan_delay.
+        throw tagBleFailure(new PendingReadingAbsentError(mac), 'idle');
+      }
       await holdPairing(found.device, mac, adapter, found.waitStartedAt);
       manufacturerData = sessionManufacturerData(mac, found.advert);
 

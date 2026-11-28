@@ -7,6 +7,7 @@ import {
   abortableSleep,
   POST_DISCONNECT_GRACE_MS,
   PairingDeferredError,
+  PendingReadingAbsentError,
   SessionTimeoutError,
   StaleLinkError,
 } from '../ble/types.js';
@@ -60,7 +61,7 @@ export async function buildReadingSource(
   // Re-derived on each call (and on each reload) so edits to users[0] land on
   // the next cycle without a process restart.
   const profile = () => resolveUserProfile(ctx.config.users[0], ctx.config.scale);
-  const scaleAuth = () => resolveScaleAuth(ctx.config.users[0]);
+  const scaleAuth = () => resolveScaleAuth(ctx.config.users);
 
   const plan = await createReadingSource({
     bleHandler: ctx.bleHandler,
@@ -145,6 +146,7 @@ export async function buildReadingSource(
     // connected (#472) is a scale that was found, too, and so is one whose
     // pairing is held back after nobody confirmed it (#471).
     failureLogPrefixFor: (err) => {
+      if (err instanceof PendingReadingAbsentError) return 'Scale found, no weigh-in advertised';
       if (bleFailureKind(err) === 'blocked') return 'Scale found but not connected';
       if (err instanceof StaleLinkError) return 'Scale found but not connected';
       if (err instanceof PairingDeferredError) return 'Scale found, waiting to pair';

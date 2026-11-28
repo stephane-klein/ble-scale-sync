@@ -63,7 +63,7 @@ export class PollReadingSource implements ReadingSource {
       targetMac: this.ctx.scaleMac,
       adapters: this.adapters,
       profile,
-      scaleAuth: resolveScaleAuth(primaryUser),
+      scaleAuth: resolveScaleAuth(this.ctx.config.users),
       abortSignal: cycle.signal,
       bleHandler: this.ctx.bleHandler,
       mqttProxy: this.ctx.mqttProxy,

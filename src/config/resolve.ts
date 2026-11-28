@@ -92,13 +92,30 @@ export function resolveUserProfile(user: UserConfig, scaleConfig: ScaleConfig): 
   };
 }
 
-/** The Beurer consent material a session hands to the adapter, from `users[0]`. */
-export function resolveScaleAuth(user: UserConfig | undefined): ScaleAuth {
+/**
+ * The Beurer consent material a session hands to the adapter.
+ *
+ * The primary user (the first entry) keeps the historical single-consent
+ * fields. Every user with both a PIN and a slot is also collected into
+ * `consents`, which drives the multi-user stored-measurement sweep. A user
+ * without `beurer_user_index` cannot be addressed on the scale, so only the
+ * first one gets the historical implicit slot 1; the others are skipped rather
+ * than guessed.
+ */
+export function resolveScaleAuth(users: UserConfig[]): ScaleAuth {
+  const primary = users[0];
+  const consents = users.flatMap((user, position) => {
+    const userIndex = user.beurer_user_index ?? (position === 0 ? 1 : undefined);
+    if (user.beurer_pin == null || userIndex == null) return [];
+    return [{ userIndex, pin: user.beurer_pin }];
+  });
+
   return {
-    pin: user?.beurer_pin,
-    userIndex: user?.beurer_user_index,
-    provision: user?.beurer_provision,
-    registerNewUser: user?.beurer_register_new_user,
+    pin: primary?.beurer_pin,
+    userIndex: primary?.beurer_user_index,
+    provision: primary?.beurer_provision,
+    registerNewUser: primary?.beurer_register_new_user,
+    consents,
   };
 }
 

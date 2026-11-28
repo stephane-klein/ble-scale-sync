@@ -58,8 +58,13 @@ vi.mock('../../src/ble/types.js', async (importOriginal) => {
 });
 
 const { buildReadingSource } = await import('../../src/runtime/sources.js');
-const { POST_DISCONNECT_GRACE_MS, PairingDeferredError, SessionTimeoutError, StaleLinkError } =
-  await import('../../src/ble/types.js');
+const {
+  POST_DISCONNECT_GRACE_MS,
+  PairingDeferredError,
+  PendingReadingAbsentError,
+  SessionTimeoutError,
+  StaleLinkError,
+} = await import('../../src/ble/types.js');
 import type { AppContext } from '../../src/runtime/context.js';
 import type { ScaleAdapter } from '../../src/interfaces/scale-adapter.js';
 import { tagBleFailure } from '../../src/ble/failure-kind.js';
@@ -128,7 +133,7 @@ describe('buildReadingSource() wiring (#186, #246)', () => {
       adapters: ADAPTERS,
       targetMac: ctx.scaleMac,
       profile: expect.any(Function),
-      scaleAuth: { pin: 1234, userIndex: 2 },
+      scaleAuth: { pin: 1234, userIndex: 2, consents: [{ userIndex: 2, pin: 1234 }] },
     });
     const { profile } = h.createReadingSource.mock.calls[0][0] as { profile: ProfileSource };
     expect(currentProfile(profile)).toEqual({ __profile: 'sentinel' });
@@ -175,7 +180,7 @@ describe('buildReadingSource() wiring (#186, #246)', () => {
       adapters: ADAPTERS,
       targetMac: ctx.scaleMac,
       profile: expect.any(Function),
-      scaleAuth: { pin: 1234, userIndex: 2 },
+      scaleAuth: { pin: 1234, userIndex: 2, consents: [{ userIndex: 2, pin: 1234 }] },
     });
   });
 
@@ -266,6 +271,29 @@ describe('buildReadingSource() wiring (#186, #246)', () => {
     expect(bundle.failureLogPrefixFor?.(tagBleFailure(new Error('x'), 'idle'))).toBe(undefined);
     expect(bundle.failureLogPrefixFor?.(new Error('untagged'))).toBe(undefined);
     bundle.onFailure?.(blocked);
+    expect(h.watchdogInstances[0].recordFailure).not.toHaveBeenCalled();
+  });
+
+  // The BF720 tells from its advertisement that it holds nothing new, so the
+  // cycle skips the connect. The scale was heard, so "No scale found" would send
+  // the user looking for a range problem; and the advertisement proves the radio
+  // works, so the cycle waits like an idle one instead of backing off.
+  it('poll plan: a scale with no pending weigh-in says so, and waits like an idle cycle', async () => {
+    h.createReadingSource.mockResolvedValue({ kind: 'poll', appliesGraceFloor: false });
+    const ctx = makeCtx({
+      bleHandler: 'auto',
+      config: {
+        users: [{}],
+        scale: {},
+        runtime: { scan_cooldown: 5, idle_rescan_delay: 30 },
+      } as never,
+    });
+    const bundle = await buildReadingSource(ctx, ADAPTERS, 7, 30);
+    const absent = tagBleFailure(new PendingReadingAbsentError('AA:BB:CC:DD:EE:FF'), 'idle');
+
+    expect(bundle.failureLogPrefixFor?.(absent)).toBe('Scale found, no weigh-in advertised');
+    expect(bundle.failureDelayMs?.(absent)).toBe(30_000);
+    bundle.onFailure?.(absent);
     expect(h.watchdogInstances[0].recordFailure).not.toHaveBeenCalled();
   });
 
